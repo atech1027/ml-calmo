@@ -1,0 +1,695 @@
+"""
+ML-CALMO: Main implementation of the integrated optimization system
+"""
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+from typing import Dict, List, Tuple, Optional
+from dataclasses import dataclass
+import json
+import logging
+from datetime import datetime, timedelta
+import argparse
+from pathlib import Path
+
+# Configure logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+# ============================================================================
+# Data Structures
+# ============================================================================
+
+@dataclass
+class Order:
+    """Represents a delivery order"""
+    id: int
+    location: Tuple[float, float]
+    demand: float
+    is_priority: bool
+    arrival_time: float
+    deadline: Optional[float] = None
+    penalty_weight: float = 0.0
+    service_time: float = 5.0
+    loading_time: float = 2.0
+
+@dataclass
+class Vehicle:
+    """Represents a delivery vehicle"""
+    id: int
+    capacity: float
+    current_location: Tuple[float, float]
+    available_capacity: float
+    current_orders: List[Order]
+    utilization: float = 0.0
+    service_rate: float = 10.0  # orders per hour
+
+@dataclass
+class SystemState:
+    """Current system state"""
+    time: float
+    vehicles: List[Vehicle]
+    pending_orders: List[Order]
+    completed_orders: List[Order]
+    system_utilization: float
+    
+# ============================================================================
+# LSTM Demand Predictor
+# ============================================================================
+
+class LSTMDemandPredictor(nn.Module):
+    """LSTM model for demand prediction"""
+    
+    def __init__(self, input_size=7, hidden_size=128, num_layers=2, output_size=2):
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.num_layers = num_layers
+        
+        self.lstm = nn.LSTM(input_size, hidden_size, num_layers, batch_first=True)
+        self.fc = nn.Linear(hidden_size, output_size)
+        
+    def forward(self, x):
+        h0 = torch.zeros(self.num_layers, x.size(0), self.hidden_size).to(x.device)
+        c0 = torch.zeros(self.num_layers, x.size(0), self.hidden_size).to(x.device)
+        
+        out, _ = self.lstm(x, (h0, c0))
+        out = self.fc(out[:, -1, :])
+        return torch.relu(out)  # Ensure positive rates
+    
+    def predict(self, historical_data: np.ndarray) -> Tuple[float, float]:
+        """Predict arrival rates for priority and regular orders"""
+        self.eval()
+        with torch.no_grad():
+            x = torch.FloatTensor(historical_data).unsqueeze(0)
+            output = self(x)
+            lambda_p, lambda_c = output[0].numpy()
+        return float(lambda_p), float(lambda_c)
+
+# ============================================================================
+# CNN Traffic Analyzer
+# ============================================================================
+
+class CNNTrafficAnalyzer(nn.Module):
+    """CNN model for traffic analysis and travel time prediction"""
+    
+    def __init__(self, grid_size=20, time_steps=12):
+        super().__init__()
+        
+        # Convolutional layers
+        self.conv1 = nn.Conv2d(time_steps, 32, kernel_size=3, padding=1)
+        self.conv2 = nn.Conv2d(32, 64, kernel_size=3, padding=1)
+        self.conv3 = nn.Conv2d(64, 128, kernel_size=3, padding=1)
+        
+        self.pool = nn.MaxPool2d(2, 2)
+        self.dropout = nn.Dropout(0.2)
+        
+        # Calculate size after convolutions
+        conv_output_size = 128 * (grid_size // 8) * (grid_size // 8)
+        
+        # Fully connected layers
+        self.fc1 = nn.Linear(conv_output_size, 256)
+        self.fc2 = nn.Linear(256, grid_size * grid_size)
+        
+    def forward(self, x):
+        x = self.pool(torch.relu(self.conv1(x)))
+        x = self.pool(torch.relu(self.conv2(x)))
+        x = self.pool(torch.relu(self.conv3(x)))
+        
+        x = x.view(x.size(0), -1)
+        x = self.dropout(x)
+        x = torch.relu(self.fc1(x))
+        x = self.fc2(x)
+        
+        # Reshape to travel time matrix
+        batch_size = x.size(0)
+        grid_size = int(np.sqrt(x.size(1)))
+        return x.view(batch_size, grid_size, grid_size)
+    
+    def predict_travel_times(self, traffic_grid: np.ndarray, locations: List[Tuple]) -> np.ndarray:
+        """Predict travel times between locations"""
+        self.eval()
+        with torch.no_grad():
+            x = torch.FloatTensor(traffic_grid).unsqueeze(0)
+            travel_matrix = self(x)[0].numpy()
+            
+        # Extract travel times for specific locations
+        n = len(locations)
+        travel_times = np.zeros((n, n))
+        
+        for i, loc1 in enumerate(locations):
+            for j, loc2 in enumerate(locations):
+                # Map continuous coordinates to grid indices
+                grid_i = int(loc1[0] * travel_matrix.shape[0])
+                grid_j = int(loc2[1] * travel_matrix.shape[1])
+                
+                # Base travel time from CNN prediction
+                base_time = abs(travel_matrix[min(grid_i, travel_matrix.shape[0]-1), 
+                                             min(grid_j, travel_matrix.shape[1]-1)])
+                
+                # Add distance component
+                distance = np.sqrt((loc1[0] - loc2[0])**2 + (loc1[1] - loc2[1])**2)
+                travel_times[i, j] = base_time + distance * 2.0  # 2 min per unit distance
+                
+        return travel_times
+
+# ============================================================================
+# DQN Route Optimizer
+# ============================================================================
+
+class DQN(nn.Module):
+    """Deep Q-Network for route optimization"""
+    
+    def __init__(self, state_size, action_size, hidden_layers=[512, 256, 128]):
+        super().__init__()
+        
+        layers = []
+        prev_size = state_size
+        
+        for hidden_size in hidden_layers:
+            layers.extend([
+                nn.Linear(prev_size, hidden_size),
+                nn.ReLU(),
+                nn.Dropout(0.1)
+            ])
+            prev_size = hidden_size
+            
+        layers.append(nn.Linear(prev_size, action_size))
+        
+        self.network = nn.Sequential(*layers)
+        
+    def forward(self, x):
+        return self.network(x)
+
+class DQNRouteOptimizer:
+    """DQN-based route optimization with queueing constraints"""
+    
+    def __init__(self, state_size=100, max_vehicles=20, max_orders=50,
+                 learning_rate=1e-4, gamma=0.95, epsilon=0.1):
+        self.state_size = state_size
+        self.action_size = max_vehicles * max_orders
+        self.gamma = gamma
+        self.epsilon = epsilon
+        
+        # Neural networks
+        self.q_network = DQN(state_size, self.action_size)
+        self.target_network = DQN(state_size, self.action_size)
+        self.optimizer = torch.optim.Adam(self.q_network.parameters(), lr=learning_rate)
+        
+        # Experience replay
+        self.memory = []
+        self.batch_size = 32
+        
+    def get_state_vector(self, state: SystemState, order: Order) -> np.ndarray:
+        """Convert system state to feature vector"""
+        features = []
+        
+        # Vehicle features (top 5 closest vehicles)
+        vehicles_sorted = sorted(state.vehicles, 
+                               key=lambda v: np.sqrt((v.current_location[0] - order.location[0])**2 + 
+                                                    (v.current_location[1] - order.location[1])**2))[:5]
+        
+        for v in vehicles_sorted:
+            features.extend([
+                v.current_location[0], v.current_location[1],
+                v.available_capacity / v.capacity,
+                v.utilization,
+                len(v.current_orders)
+            ])
+            
+        # Pad if fewer than 5 vehicles
+        while len(features) < 25:
+            features.extend([0, 0, 0, 0, 0])
+            
+        # Order features
+        features.extend([
+            order.location[0], order.location[1],
+            order.demand,
+            float(order.is_priority),
+            order.arrival_time,
+            order.deadline if order.deadline else 0,
+            order.service_time,
+            order.loading_time
+        ])
+        
+        # System features
+        features.extend([
+            state.system_utilization,
+            len(state.pending_orders),
+            len(state.completed_orders),
+            state.time
+        ])
+        
+        # Pad or truncate to state_size
+        if len(features) < self.state_size:
+            features.extend([0] * (self.state_size - len(features)))
+        else:
+            features = features[:self.state_size]
+            
+        return np.array(features, dtype=np.float32)
+    
+    def select_action(self, state: SystemState, order: Order, valid_vehicles: List[int]) -> int:
+        """Select vehicle for order assignment using epsilon-greedy"""
+        if np.random.random() < self.epsilon:
+            return np.random.choice(valid_vehicles)
+            
+        state_vector = torch.FloatTensor(self.get_state_vector(state, order)).unsqueeze(0)
+        
+        with torch.no_grad():
+            q_values = self.q_network(state_vector)[0]
+            
+        # Mask invalid actions
+        masked_q = q_values.numpy().copy()
+        for i in range(len(state.vehicles)):
+            if i not in valid_vehicles:
+                masked_q[i * len(state.pending_orders)] = -np.inf
+                
+        return valid_vehicles[np.argmax([masked_q[v * len(state.pending_orders)] 
+                                        for v in valid_vehicles])]
+
+# ============================================================================
+# Queueing Theory Controller
+# ============================================================================
+
+class QueueingController:
+    """Queueing theory controller for stability analysis"""
+    
+    def __init__(self, stability_margin=0.05, time_window=15):
+        self.stability_margin = stability_margin
+        self.time_window = time_window  # minutes for piecewise-stationary
+        
+    def calculate_utilization(self, vehicle: Vehicle, lambda_p: float, lambda_c: float) -> float:
+        """Calculate vehicle utilization factor"""
+        total_arrival_rate = lambda_p + lambda_c
+        return total_arrival_rate / vehicle.service_rate
+    
+    def check_stability(self, vehicles: List[Vehicle], 
+                       predicted_lambda_p: float, predicted_lambda_c: float) -> bool:
+        """Check if system remains stable with predicted arrival rates"""
+        for vehicle in vehicles:
+            utilization = self.calculate_utilization(vehicle, 
+                                                    predicted_lambda_p / len(vehicles),
+                                                    predicted_lambda_c / len(vehicles))
+            if utilization >= 1 - self.stability_margin:
+                return False
+        return True
+    
+    def admission_control(self, state: SystemState, new_order: Order) -> bool:
+        """Determine whether to accept new order based on stability"""
+        # Calculate current system load
+        system_load = np.mean([v.utilization for v in state.vehicles])
+        
+        # Reject low-priority orders if system is heavily loaded
+        if system_load > 0.9 and not new_order.is_priority:
+            logger.info(f"Rejecting order {new_order.id} due to high system load: {system_load:.2f}")
+            return False
+            
+        # Always accept priority orders if possible
+        if new_order.is_priority:
+            # Find least loaded vehicle
+            min_util_vehicle = min(state.vehicles, key=lambda v: v.utilization)
+            if min_util_vehicle.utilization < 0.95:
+                return True
+                
+        return system_load < 0.95
+    
+    def calculate_preference_matrix(self, state: SystemState, order: Order,
+                                   travel_times: np.ndarray) -> np.ndarray:
+        """Calculate preference scores for vehicle-order assignment"""
+        n_vehicles = len(state.vehicles)
+        preferences = np.zeros(n_vehicles)
+        
+        for i, vehicle in enumerate(state.vehicles):
+            # Distance to order
+            distance = np.sqrt((vehicle.current_location[0] - order.location[0])**2 + 
+                             (vehicle.current_location[1] - order.location[1])**2)
+            
+            # Capacity constraint
+            if vehicle.available_capacity < order.demand:
+                preferences[i] = -np.inf
+                continue
+                
+            # Calculate score components
+            travel_score = 1.0 / (1.0 + distance)
+            capacity_score = vehicle.available_capacity / vehicle.capacity
+            utilization_score = 1.0 - vehicle.utilization
+            
+            # Priority bonus
+            priority_bonus = 2.0 if order.is_priority else 1.0
+            
+            # Combined preference score
+            preferences[i] = (travel_score + capacity_score + utilization_score) * priority_bonus
+            
+        return preferences
+
+# ============================================================================
+# ML-CALMO Integration
+# ============================================================================
+
+class MLCALMOSystem:
+    """Integrated ML-CALMO optimization system"""
+    
+    def __init__(self, config_path: str):
+        with open(config_path, 'r') as f:
+            self.config = json.load(f)
+            
+        # Initialize components
+        self.lstm_predictor = LSTMDemandPredictor()
+        self.cnn_analyzer = CNNTrafficAnalyzer()
+        self.dqn_optimizer = DQNRouteOptimizer()
+        self.queue_controller = QueueingController(
+            stability_margin=self.config['system']['stability_margin'],
+            time_window=self.config['system']['time_window']
+        )
+        
+        # Load pre-trained models if available
+        self.load_models()
+        
+        # Performance metrics
+        self.metrics = {
+            'total_orders': 0,
+            'completed_orders': 0,
+            'priority_success': 0,
+            'total_delivery_time': 0,
+            'total_waiting_time': 0,
+            'rejected_orders': 0
+        }
+        
+    def load_models(self):
+        """Load pre-trained model weights"""
+        model_dir = Path(self.config.get('model_dir', 'models'))
+        
+        try:
+            if (model_dir / 'lstm_demand.pth').exists():
+                self.lstm_predictor.load_state_dict(
+                    torch.load(model_dir / 'lstm_demand.pth', map_location='cpu')
+                )
+                logger.info("Loaded LSTM model")
+                
+            if (model_dir / 'cnn_traffic.pth').exists():
+                self.cnn_analyzer.load_state_dict(
+                    torch.load(model_dir / 'cnn_traffic.pth', map_location='cpu')
+                )
+                logger.info("Loaded CNN model")
+                
+            if (model_dir / 'dqn_router.pth').exists():
+                self.dqn_optimizer.q_network.load_state_dict(
+                    torch.load(model_dir / 'dqn_router.pth', map_location='cpu')
+                )
+                self.dqn_optimizer.target_network.load_state_dict(
+                    torch.load(model_dir / 'dqn_router.pth', map_location='cpu')
+                )
+                logger.info("Loaded DQN model")
+        except Exception as e:
+            logger.warning(f"Could not load some models: {e}")
+            logger.info("Using randomly initialized models")
+    
+    def run_optimization(self, scenario_data: Dict, max_time: float = 480.0) -> Dict:
+        """Run complete optimization for a scenario"""
+        
+        # Initialize system state
+        state = self.initialize_state(scenario_data)
+        
+        # Simulation loop
+        current_time = 0.0
+        time_step = 1.0  # 1 minute intervals
+        
+        while current_time < max_time and (state.pending_orders or 
+                                          any(v.current_orders for v in state.vehicles)):
+            
+            # Every time window, update predictions
+            if int(current_time) % self.queue_controller.time_window == 0:
+                self.update_predictions(state, scenario_data)
+            
+            # Process new arrivals
+            new_orders = self.generate_orders(current_time, scenario_data)
+            for order in new_orders:
+                if self.queue_controller.admission_control(state, order):
+                    state.pending_orders.append(order)
+                    self.metrics['total_orders'] += 1
+                else:
+                    self.metrics['rejected_orders'] += 1
+            
+            # Assign orders to vehicles
+            self.assign_orders(state)
+            
+            # Update vehicle positions and complete deliveries
+            self.update_vehicles(state, time_step)
+            
+            # Update time
+            current_time += time_step
+            state.time = current_time
+            
+            # Update system utilization
+            state.system_utilization = np.mean([v.utilization for v in state.vehicles])
+            
+        # Calculate final metrics
+        return self.calculate_metrics(state)
+    
+    def initialize_state(self, scenario_data: Dict) -> SystemState:
+        """Initialize system state from scenario data"""
+        vehicles = []
+        
+        for i in range(scenario_data['num_vehicles']):
+            vehicle = Vehicle(
+                id=i,
+                capacity=np.random.uniform(80, 150),
+                current_location=(np.random.random(), np.random.random()),
+                available_capacity=0,
+                current_orders=[]
+            )
+            vehicle.available_capacity = vehicle.capacity
+            vehicles.append(vehicle)
+            
+        return SystemState(
+            time=0.0,
+            vehicles=vehicles,
+            pending_orders=[],
+            completed_orders=[],
+            system_utilization=0.0
+        )
+    
+    def update_predictions(self, state: SystemState, scenario_data: Dict):
+        """Update ML predictions for current time window"""
+        
+        # Prepare historical data for LSTM (dummy data for demo)
+        historical_data = np.random.randn(168, 7)  # 168 hours, 7 features
+        
+        # Predict arrival rates
+        lambda_p, lambda_c = self.lstm_predictor.predict(historical_data)
+        
+        # Update vehicle service rates based on traffic
+        traffic_grid = np.random.randn(12, 20, 20)  # 12 time steps, 20x20 grid
+        locations = [v.current_location for v in state.vehicles]
+        locations.extend([o.location for o in state.pending_orders[:10]])  # Top 10 orders
+        
+        if len(locations) > 1:
+            travel_times = self.cnn_analyzer.predict_travel_times(traffic_grid, locations)
+            
+            # Update vehicle service rates based on average travel times
+            for i, vehicle in enumerate(state.vehicles):
+                avg_travel = np.mean(travel_times[i, :])
+                vehicle.service_rate = 60.0 / (avg_travel + 5.0)  # Convert to orders/hour
+    
+    def generate_orders(self, current_time: float, scenario_data: Dict) -> List[Order]:
+        """Generate new orders based on arrival process"""
+        
+        # Non-homogeneous Poisson process
+        base_rate = scenario_data.get('base_arrival_rate', 10.0)
+        rate = base_rate * (1 + 0.5 * np.sin(2 * np.pi * current_time / 480))
+        
+        # Number of arrivals in this time step
+        num_arrivals = np.random.poisson(rate / 60.0)  # Convert to per-minute rate
+        
+        orders = []
+        for _ in range(num_arrivals):
+            is_priority = np.random.random() < 0.2
+            
+            order = Order(
+                id=int(current_time * 1000 + np.random.randint(1000)),
+                location=(np.random.random(), np.random.random()),
+                demand=np.random.uniform(1, 10),
+                is_priority=is_priority,
+                arrival_time=current_time,
+                deadline=current_time + np.random.exponential(20) if is_priority else None,
+                penalty_weight=np.random.uniform(10, 50) if is_priority else 0,
+                service_time=np.random.gamma(2, 2.5),
+                loading_time=np.random.gamma(1.5, 2)
+            )
+            orders.append(order)
+            
+        return orders
+    
+    def assign_orders(self, state: SystemState):
+        """Assign pending orders to vehicles"""
+        
+        if not state.pending_orders:
+            return
+            
+        # Sort orders by priority and arrival time
+        state.pending_orders.sort(key=lambda o: (not o.is_priority, o.arrival_time))
+        
+        # Get travel time predictions
+        locations = [v.current_location for v in state.vehicles]
+        locations.extend([o.location for o in state.pending_orders])
+        
+        traffic_grid = np.random.randn(12, 20, 20)
+        travel_times = self.cnn_analyzer.predict_travel_times(traffic_grid, locations)
+        
+        assigned_orders = []
+        
+        for order in state.pending_orders[:10]:  # Process top 10 orders
+            # Calculate preference matrix
+            preferences = self.queue_controller.calculate_preference_matrix(
+                state, order, travel_times
+            )
+            
+            # Get valid vehicles (with capacity)
+            valid_vehicles = [i for i, v in enumerate(state.vehicles) 
+                            if v.available_capacity >= order.demand]
+            
+            if not valid_vehicles:
+                continue
+                
+            # Select vehicle using DQN
+            vehicle_idx = self.dqn_optimizer.select_action(state, order, valid_vehicles)
+            
+            # Verify stability constraint
+            vehicle = state.vehicles[vehicle_idx]
+            new_utilization = vehicle.utilization + 1.0 / vehicle.service_rate
+            
+            if new_utilization < 1 - self.queue_controller.stability_margin:
+                # Assign order to vehicle
+                vehicle.current_orders.append(order)
+                vehicle.available_capacity -= order.demand
+                vehicle.utilization = new_utilization
+                assigned_orders.append(order)
+                
+                logger.debug(f"Assigned order {order.id} to vehicle {vehicle.id}")
+        
+        # Remove assigned orders from pending
+        for order in assigned_orders:
+            state.pending_orders.remove(order)
+    
+    def update_vehicles(self, state: SystemState, time_step: float):
+        """Update vehicle positions and complete deliveries"""
+        
+        for vehicle in state.vehicles:
+            if not vehicle.current_orders:
+                continue
+                
+            # Process first order in queue
+            order = vehicle.current_orders[0]
+            
+            # Simple delivery completion (would be more complex in reality)
+            delivery_time = (order.service_time + order.loading_time + 
+                           np.sqrt((vehicle.current_location[0] - order.location[0])**2 + 
+                                 (vehicle.current_location[1] - order.location[1])**2) * 10)
+            
+            if np.random.random() < time_step / delivery_time:
+                # Complete delivery
+                vehicle.current_orders.pop(0)
+                vehicle.current_location = order.location
+                vehicle.available_capacity += order.demand
+                vehicle.utilization = max(0, vehicle.utilization - 1.0 / vehicle.service_rate)
+                
+                # Update metrics
+                state.completed_orders.append(order)
+                self.metrics['completed_orders'] += 1
+                self.metrics['total_delivery_time'] += state.time - order.arrival_time
+                
+                if order.is_priority:
+                    if order.deadline and state.time <= order.deadline:
+                        self.metrics['priority_success'] += 1
+                        
+                logger.debug(f"Vehicle {vehicle.id} completed order {order.id}")
+    
+    def calculate_metrics(self, state: SystemState) -> Dict:
+        """Calculate final performance metrics"""
+        
+        if self.metrics['completed_orders'] > 0:
+            avg_delivery_time = self.metrics['total_delivery_time'] / self.metrics['completed_orders']
+            service_success_rate = self.metrics['completed_orders'] / max(1, self.metrics['total_orders'])
+        else:
+            avg_delivery_time = 0
+            service_success_rate = 0
+            
+        # Calculate service efficiency
+        total_time = state.time * len(state.vehicles)
+        productive_time = self.metrics['total_delivery_time']
+        service_efficiency = productive_time / max(1, total_time)
+        
+        results = {
+            'avg_delivery_time': avg_delivery_time,
+            'service_success_rate': service_success_rate,
+            'service_efficiency': service_efficiency,
+            'priority_success_rate': self.metrics['priority_success'] / max(1, sum(1 for o in state.completed_orders if o.is_priority)),
+            'total_cost': self.metrics['total_delivery_time'] * 0.5,  # Simple cost model
+            'rejected_orders': self.metrics['rejected_orders'],
+            'completed_orders': self.metrics['completed_orders'],
+            'system_utilization': np.mean([v.utilization for v in state.vehicles])
+        }
+        
+        return results
+
+# ============================================================================
+# Main Execution
+# ============================================================================
+
+def main():
+    parser = argparse.ArgumentParser(description='Run ML-CALMO optimization')
+    parser.add_argument('--config', type=str, default='configs/default.json',
+                       help='Path to configuration file')
+    parser.add_argument('--scenario', type=str, default='data/scenarios/test_scenario.json',
+                       help='Path to scenario file')
+    parser.add_argument('--output', type=str, default='results/experiment_1',
+                       help='Output directory for results')
+    parser.add_argument('--seed', type=int, default=42,
+                       help='Random seed for reproducibility')
+    
+    args = parser.parse_args()
+    
+    # Set random seeds
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    
+    # Create output directory
+    output_dir = Path(args.output)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    
+    # Load scenario
+    with open(args.scenario, 'r') as f:
+        scenario_data = json.load(f)
+    
+    # Initialize ML-CALMO system
+    logger.info("Initializing ML-CALMO system...")
+    mlcalmo = MLCALMOSystem(args.config)
+    
+    # Run optimization
+    logger.info("Running optimization...")
+    results = mlcalmo.run_optimization(scenario_data)
+    
+    # Save results
+    results_path = output_dir / 'results.json'
+    with open(results_path, 'w') as f:
+        json.dump(results, f, indent=2)
+    
+    # Print results
+    print("\n" + "="*50)
+    print("ML-CALMO Optimization Results")
+    print("="*50)
+    print(f"Average Delivery Time: {results['avg_delivery_time']:.2f} minutes")
+    print(f"Service Success Rate: {results['service_success_rate']*100:.1f}%")
+    print(f"Service Efficiency: {results['service_efficiency']*100:.1f}%")
+    print(f"Priority Success Rate: {results['priority_success_rate']*100:.1f}%")
+    print(f"Total Cost: ${results['total_cost']:.2f}")
+    print(f"System Utilization: {results['system_utilization']*100:.1f}%")
+    print(f"Completed Orders: {results['completed_orders']}")
+    print(f"Rejected Orders: {results['rejected_orders']}")
+    print("="*50)
+    
+    logger.info(f"Results saved to {results_path}")
+
+if __name__ == "__main__":
+    main()
